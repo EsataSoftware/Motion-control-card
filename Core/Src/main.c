@@ -102,9 +102,9 @@ int main(void)
   OUTPUT_init();
   PVD_Config();
   fixed_math_init();     // 初始化定点数查表 (平方根/正弦)
-  torque_comp_init();    // 初始化力矩补偿默认参数
+  Homing_Init();         // 回零状态机复位 (参数在 homing.c 的配置表里)
   Scheduler_Setup();     // 初始化任务调度
-  HAL_Delay(10000);      // 网口模块需要10秒准备
+  HAL_Delay(NET_MODULE_BOOT_MS);  // 等外部网口模块就绪, 见 main.h 中的说明
   Serial_Init();
   /* USER CODE END 2 */
 

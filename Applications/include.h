@@ -1,10 +1,6 @@
 /**
  * @file    include.h
  * @brief   全局头文件 — 所有应用模块的统一入口
- *
- * 更新:
- *   - 新增 fixed_math, scurve_profile, torque_comp 模块
- *   - 修复 extern 声明与 include.c 定义一致
  */
 
 #ifndef _INCLUDE_H
@@ -21,17 +17,23 @@
 /* ── 应用层模块 ── */
 #include "Scheduler.h"
 #include "control.h"
-#include "math.h"
+#include "trapezoid.h"        /* 梯形加减速 (原 math.h, 因遮蔽标准库而改名) */
 #include "fixed_math.h"
 #include "scurve_profile.h"
-#include "torque_comp.h"
 
-/* ── 硬件层模块 ── */
+/* ── 硬件层模块 ──
+ * 注意大小写: 文件名是 Serial.h / INPUT.h / OUTPUT.h / PVD.h。
+ * Windows 文件系统不区分大小写, 写错也能过; Linux (交叉编译 CI) 会直接
+ * 报找不到头文件。这里按真实文件名书写。 */
 #include "H_Tmc2209.h"
-#include "serial.h"
-#include "input.h"
-#include "output.h"
-#include "pvd.h"
+#include "Serial.h"
+#include "INPUT.h"
+#include "OUTPUT.h"
+#include "PVD.h"
+
+/* ── 应用层: 回零 ──
+ * 放在 H_Tmc2209.h 之后, 因为它依赖 MotorStruct / MOTOR_COUNT。 */
+#include "homing.h"
 
 /* ── 硬件映射数组 (定义在 include.c) ── */
 

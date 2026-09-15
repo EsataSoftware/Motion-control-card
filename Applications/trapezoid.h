@@ -1,16 +1,29 @@
 /**
- * @file    math.h
- * @brief   运动控制数学库 — 梯形 & S 曲线加减速
+ * @file    trapezoid.h
+ * @brief   梯形加减速规划
  *
- * 保留原有梯形加减速接口 (向后兼容),
- * 新增 S 曲线配置和规划结构。
+ * 保留原有梯形加减速接口 (向后兼容)。
+ * S 曲线的配置与规划结构在 scurve_profile.h。
  *
- * 注意: 原浮点 sqrtf 实现仅用于梯形兼容模式,
+ * ⚠ 本文件原名为 math.h —— 那是个陷阱, 已改名, 原因值得记住:
+ *
+ *   编译命令里 -I../Applications 排在工具链系统目录之前, 所以源文件中
+ *   `#include <math.h>` 会先命中本文件, 而本文件自己的包含卫士 `_MATH_H`
+ *   已由上一行的 `#include "math.h"` 定义, 于是第二次包含被静默跳过 ——
+ *   **真正的系统 <math.h> 从未被包含**。
+ *
+ *   后果: trapezoid.c 里的 sqrtf() 变成隐式声明。ARMCC 会回退到内建原型
+ *   侥幸算对, 但换工具链、换 -I 顺序、或改掉包含卫士, 它就会静默按
+ *   `int sqrtf(float)` 返回整数 —— 数值全错且不报错。
+ *
+ *   教训: 自定义头文件不要与标准库头文件重名。
+ *
+ * 注意: 这里的浮点 sqrtf 实现仅用于梯形兼容模式,
  * 新代码请使用 fixed_math.h 中的定点运算。
  */
 
-#ifndef _MATH_H
-#define _MATH_H
+#ifndef _TRAPEZOID_H
+#define _TRAPEZOID_H
 
 #include <stdint.h>
 #include <stdbool.h>
@@ -48,4 +61,4 @@ MotionStep calc_trapezoid_profile(TrapezoidVelocity profile);
 uint16_t get_step_speed(int step_idx, MotionStep phase,
                         TrapezoidVelocity profile);
 
-#endif /* _MATH_H */
+#endif /* _TRAPEZOID_H */

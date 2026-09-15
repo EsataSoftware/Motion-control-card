@@ -1,5 +1,5 @@
-#include "math.h"
-#include <math.h>
+#include "trapezoid.h"
+#include <math.h>   /* 现在能真正解析到系统头了 —— 见 trapezoid.h 顶部的说明 */
 
 MotionStep calc_trapezoid_profile(TrapezoidVelocity profile) // 计算梯形运动规划
 {

@@ -9,18 +9,72 @@
  *   STOP_mode      (3): 停止
  *
  * 特性:
- *   - 采用 Q16.16 定点数替代浮点 sqrtf, ISR 中零浮点运算
- *   - 集成前馈式力矩补偿, 根据速度动态调节 PWM 占空比
- *   - 最高 40kHz 6 轴并行脉冲输出
+ *   - S 曲线模式采用 Q16.16 定点数, ISR 中零浮点运算
+ *   - 梯形模式沿用浮点 sqrtf 路径 (见 trapezoid.h)
+ *
+ * ⚠ 关于"最高脉冲频率":
+ *   本文件早期版本声称"最高 40kHz 6 轴并行脉冲输出"。该数字**未经实测**,
+ *   且静态分析表明不可达 —— 六轴各有独立的定时器中断, 且 NVIC 优先级
+ *   全部相同 (同为 0), 因此彼此无法抢占, 只能串行执行: 一个轴的 ISR
+ *   在跑时, 其他五个轴的脉冲都会被推迟。六轴同时高速运行会互相阻塞。
+ *   在拿到实测数据前, 不要在任何文档或答辩材料里引用 40kHz 这个数字。
  */
 
 #include "include.h"
 
 /* ══════════════════════════════════════════════════════════════════
+ *  内部工具
+ * ══════════════════════════════════════════════════════════════════ */
+
+/**
+ * arr_from_hz — 把脉冲频率 (steps/s) 换算成定时器 ARR 值
+ *
+ *   arr = TIMER_CLK_HZ / hz - 1
+ *
+ * 推导: 向上计数模式下定时器每 (ARR + 1) 个计数产生一次更新事件, 所以
+ *       脉冲周期 = (ARR + 1) / TIMER_CLK_HZ  →  ARR = TIMER_CLK_HZ / f - 1
+ *
+ * ⚠ 本函数修正了一个 off-by-one: 原实现写的是 `TIMER_CLK_HZ/(hz+1) - 1`,
+ *   代回去得到的是 **hz + 1** Hz 而不是 hz Hz。高速时只差 0.1% 看不出来,
+ *   低速时很明显 —— 要求 10 steps/s 实际走 11 steps/s, 误差 10%。
+ *
+ * 两个边界必须处理, 否则会静默算出错误频率:
+ *
+ *   1. hz == 0  → 除零。调用方应保证 hz ≥ 1, 这里兜底返回最大值(最慢)。
+ *   2. hz 很小  → TIMER_CLK_HZ/1 - 1 = 999999, 超过 uint16_t 上限,
+ *                 直接转换会截断成 16959 (约 59 Hz)。
+ *
+ * hz 取 16..65535 时精确; hz ≤ 15 被钳到 ARR = 65535, 即约 15.3 Hz:
+ *   hz = 65535 → arr = 14      (最快约 66.7 kHz)
+ *   hz = 16    → arr = 62499   (精确 16 Hz)
+ *   hz ≤ 15    → arr = 65535   (钳位, 约 15.3 Hz)
+ */
+static uint16_t arr_from_hz(uint16_t hz)
+{
+    uint32_t arr;
+
+    if (hz == 0)
+        return 0xFFFFu;
+
+    arr = (uint32_t)TIMER_CLK_HZ / (uint32_t)hz;
+    if (arr > 0u)
+        arr -= 1u;
+    if (arr > 0xFFFFu)
+        arr = 0xFFFFu;
+    if (arr < 2u)               /* 占空比取 arr/2, 必须 ≥ 1 个计数 */
+        arr = 2u;
+
+    return (uint16_t)arr;
+}
+
+/* ══════════════════════════════════════════════════════════════════
  *  全局变量
  * ══════════════════════════════════════════════════════════════════ */
 
-MotorStruct Motor[10] = {0};
+/* 下标约定为 1..MOTOR_COUNT, 元素 [0] 仅作占位。
+ * 因此只需要 MOTOR_COUNT + 1 个元素 —— 早期版本写成 10, 白白多占
+ * 3 × 232 字节的 SRAM 且掩盖了越界访问。 */
+MotorStruct Motor[MOTOR_COUNT + 1] = {0};
 
 /* ══════════════════════════════════════════════════════════════════
  *  stepper_init — 梯形加减速初始化 (兼容旧接口)
@@ -85,6 +139,16 @@ static void scurve_stepper_init(MotorStruct *motor, uint16_t v_start,
 void Motor_Set(uint8_t num, uint8_t mode, GPIO_PinState dir, uint16_t hz,
                uint16_t vstart, uint16_t vmax, uint16_t vacc)
 {
+    /* ── 轴号合法性校验 ──
+     * num 直接来自串口帧数据 (0x01 / 0x03 指令)，取值 0~255 不受协议约束。
+     * 若不校验，下方所有 Motor[num] / motor_tim[num] 访问都会越界：
+     *   - Motor[] 只有 10 个元素，num 在 10~245 之间会静默破坏 SRAM 中的其他全局变量
+     *   - num 再大则越过 SRAM 末尾 → HardFault
+     *   - STOP 分支的 motor_tim[num] 会把任意内存当指针解引用
+     * 本校验必须位于函数内所有数组访问之前。 */
+    if (num == 0 || num > MOTOR_COUNT)
+        return;
+
     Motor[num].en = ENABLE;
 
     switch (mode)
@@ -124,11 +188,21 @@ void Motor_Set(uint8_t num, uint8_t mode, GPIO_PinState dir, uint16_t hz,
         break;
     }
 
-    Motor[num].dir = dir;
-    Motor[num].arr = (TIMER_CLK_HZ / (1 + Motor[num].hz)) - 1;
+    /* ── 速度为 0 视为停机 ──
+     * 若继续往下走, ARR = TIMER_CLK_HZ/(0+1) - 1 = 999999, 赋给 uint16_t
+     * 会截断成 16959 (约 59 Hz) —— 一个和"停止"毫无关系的速度。
+     * 协议 `0x01` 恒速模式下主机发 hz=0 是合法输入, 必须在这里拦住。 */
+    if (Motor[num].hz == 0)
+    {
+        Motor[num].mode = STOP_mode;
+        Motor[num].en   = 0;
+        HAL_TIM_Base_Stop_IT(motor_tim[num]);
+        HAL_TIM_PWM_Stop(motor_tim[num], motor_channel[num]);
+        return;
+    }
 
-    /* ── 力矩补偿: 计算初始占空比 ── */
-    Motor[num].comp_duty = torque_comp_get_duty(num, Motor[num].hz);
+    Motor[num].dir = dir;
+    Motor[num].arr = arr_from_hz(Motor[num].hz);
 
     Motor_SetSpeed(num);
 }
@@ -136,8 +210,7 @@ void Motor_Set(uint8_t num, uint8_t mode, GPIO_PinState dir, uint16_t hz,
 /* ══════════════════════════════════════════════════════════════════
  *  Motor_SetSpeed — 应用速度设置到硬件
  *
- *  设置 EN/DIR 引脚, 更新定时器 ARR 和比较值,
- *  应用力矩补偿占空比, 启动 PWM 和中断。
+ *  设置 EN/DIR 引脚, 更新定时器 ARR 和比较值, 启动 PWM 和中断。
  * ══════════════════════════════════════════════════════════════════ */
 
 void Motor_SetSpeed(uint8_t num)
@@ -150,18 +223,19 @@ void Motor_SetSpeed(uint8_t num)
                       (Motor[num].en == ENABLE) ? GPIO_PIN_SET : GPIO_PIN_RESET);
     HAL_GPIO_WritePin(dir_port[num], dir_pins[num], Motor[num].dir);
 
-    /* ── 力矩补偿: 调整占空比 ── */
-    uint8_t duty_pct = Motor[num].comp_duty;
-    if (duty_pct < 30) duty_pct = 50;  /* 下限保护 */
-    if (duty_pct > 90) duty_pct = 75;  /* 上限保护 */
-
-    /* 比较值 = ARR * (100 - duty%) / 100  (低电平占比) */
-    /* 即: duty%=50 → compare = ARR/2; duty%=75 → compare = ARR/4 */
-    uint16_t arr_val   = Motor[num].arr;
-    uint16_t cmp_val   = (uint16_t)((uint32_t)arr_val * duty_pct / 100);
-
-    __HAL_TIM_SET_AUTORELOAD(motor_tim[num], arr_val);
-    __HAL_TIM_SET_COMPARE(motor_tim[num], motor_channel[num], cmp_val);
+    /* ── 脉冲占空比固定 50% (PWM_DUTY_PERCENT) ──
+     * STEP 是边沿触发信号, TMC2209 只认上升沿, 占空比本身不影响电机
+     * 行为 —— 只要每个周期产生一个上升沿即可。取 50% 是为了让高、低
+     * 电平时间都远大于驱动器要求的最小脉宽。
+     *
+     * 这里写 arr/2 而不是 arr*PWM_DUTY_PERCENT/100: 两者等价 (宏就是 50),
+     * 但除法比乘法-除常数快几个周期, 而本文件两处都要在 ISR 热路径上跑。
+     *
+     * 比较值必须严格小于 ARR, 否则输出恒高、不再有上升沿、电机不动。
+     * arr_from_hz() 已保证 ARR ≥ 2, 故 arr/2 ≥ 1 恒成立。 */
+    __HAL_TIM_SET_AUTORELOAD(motor_tim[num], Motor[num].arr);
+    __HAL_TIM_SET_COMPARE(motor_tim[num], motor_channel[num],
+                          (uint16_t)(Motor[num].arr / 2u));
     __HAL_TIM_SET_COUNTER(motor_tim[num], 0);
 
     /* 启动 PWM 和中断 */
@@ -188,12 +262,123 @@ uint16_t Motor_GetStep(uint8_t num)
 }
 
 /* ══════════════════════════════════════════════════════════════════
+ *  Motor_StopPulse — 只停脉冲, 不动 mode/en/abs_pos
+ * ══════════════════════════════════════════════════════════════════ */
+
+void Motor_StopPulse(uint8_t num)
+{
+    if (num == 0 || num > MOTOR_COUNT)
+        return;
+
+    HAL_TIM_Base_Stop_IT(motor_tim[num]);
+    HAL_TIM_PWM_Stop(motor_tim[num], motor_channel[num]);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  Motor_Disable — 停止该轴并关闭驱动器使能
+ *
+ *  ⚠ 存在的理由是修掉一个真 bug: 只写 `Motor[num].en = 0` 是**软件
+ *    状态**, EN 引脚上的电平不会因此改变 —— 引脚只在 Motor_SetSpeed()
+ *    里被写过。于是"关掉使能"的代码实际什么都没做, 驱动器继续通电流。
+ *    本函数把软件状态和引脚电平一起改掉。
+ * ══════════════════════════════════════════════════════════════════ */
+
+void Motor_Disable(uint8_t num)
+{
+    if (num == 0 || num > MOTOR_COUNT)
+        return;
+
+    Motor_StopPulse(num);
+
+    Motor[num].mode = STOP_mode;
+    Motor[num].en   = 0;
+    Motor[num].hz   = 0;
+
+    /* 与 Motor_SetSpeed() 的约定一致: ENABLE → SET, 关闭 → RESET */
+    HAL_GPIO_WritePin(en_ports[num], en_pins[num], GPIO_PIN_RESET);
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  运动完成事件
+ * ══════════════════════════════════════════════════════════════════ */
+
+static volatile uint8_t s_motor_done[MOTOR_COUNT + 1] = {0};
+
+bool Motor_TakeDoneFlag(uint8_t num)
+{
+    if (num == 0 || num > MOTOR_COUNT)
+        return false;
+
+    bool f = (s_motor_done[num] != 0);
+    s_motor_done[num] = 0;
+    return f;
+}
+
+void Motor_ClearDoneFlag(uint8_t num)
+{
+    if (num == 0 || num > MOTOR_COUNT)
+        return;
+
+    s_motor_done[num] = 0;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  Motor_AnyRunning — 是否有轴仍在运动
+ *
+ *  "运动"的定义: 该轴已使能, 且模式不是停止。
+ *  恒速模式也算 —— 它没有"完成"的概念, 会一直跑到收到停止指令为止,
+ *  正是最需要看门狗保护的情形。
+ * ══════════════════════════════════════════════════════════════════ */
+
+bool Motor_AnyRunning(void)
+{
+    for (uint8_t i = 1; i <= MOTOR_COUNT; i++)
+    {
+        if (Motor[i].en == ENABLE && Motor[i].mode != STOP_mode)
+            return true;
+    }
+    return false;
+}
+
+/* ══════════════════════════════════════════════════════════════════
+ *  Motor_EmergencyStop — 紧急停机 (中断上下文安全)
+ *
+ *  用途: 掉电检测 (PVD) 等必须立即停止所有运动的场合。
+ *  约束: 不阻塞、不打印、不依赖调度器、不等待任何传输完成。
+ *
+ *  ⚠ EN / 输出的有效电平取决于板级电路，本函数沿用 Motor_SetSpeed()
+ *    的约定 (ENABLE → GPIO_PIN_SET，故关闭 → GPIO_PIN_RESET)。
+ *    上机前必须对照原理图确认，不能仅凭本函数推断外部负载状态。
+ * ══════════════════════════════════════════════════════════════════ */
+
+void Motor_EmergencyStop(void)
+{
+    for (uint8_t i = 1; i <= MOTOR_COUNT; i++)
+    {
+        /* 1. 先切断脉冲输出，避免电源跌落期间电机继续走步 */
+        HAL_TIM_Base_Stop_IT(motor_tim[i]);
+        HAL_TIM_PWM_Stop(motor_tim[i], motor_channel[i]);
+
+        /* 2. 复位软件运行状态 */
+        Motor[i].mode = STOP_mode;
+        Motor[i].en   = 0;
+        Motor[i].hz   = 0;
+
+        /* 3. 关闭驱动器使能 */
+        HAL_GPIO_WritePin(en_ports[i], en_pins[i], GPIO_PIN_RESET);
+    }
+}
+
+/* ══════════════════════════════════════════════════════════════════
  *  HAL_TIM_PeriodElapsedCallback — 定时器更新中断回调
  *
  *  ISR 热路径 — 对性能敏感。已优化:
  *   - S 曲线: 纯定点运算 (无 sqrtf, 无浮点)
  *   - 梯形: 保留原浮点路径以兼容 (可配置切换到定点)
- *   - 力矩补偿: 每 8 步更新一次占空比 (减少计算开销)
+ *
+ *  ⚠ 每个轴有独立的定时器中断, 且六轴 NVIC 优先级相同 (均为 0),
+ *    彼此不能抢占 —— 一个轴的 ISR 执行期间, 其他轴的脉冲会被推迟。
+ *    任何在 ISR 里新增的计算都会按轴数放大成抖动。
  * ══════════════════════════════════════════════════════════════════ */
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
@@ -201,6 +386,15 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     for (int i = 1; i <= MOTOR_COUNT; i++)
     {
         if (htim != motor_tim[i]) continue;
+
+        /* ── 位置累计 + 回零保护 ──
+         * ⚠ 必须放在下面 Constant_speed 的早退**之前**。
+         *   回零的寻位段用的正是恒速模式, 若放在后面, 恒速轴既不计位置
+         *   也不检查限位 —— 而恒速模式恰恰是唯一"会一直跑到撞为止"的
+         *   模式, 正是最需要保护的场合。
+         *   返回 true 表示回零路径已强制停了脉冲, 本拍不再做任何处理。 */
+        if (Homing_IsrTick(i))
+            break;
 
         /* ── 恒速模式: 无需处理 ── */
         if (Motor[i].mode == Constant_speed)
@@ -221,6 +415,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
             Motor[i].target_step  = 0;
             HAL_TIM_Base_Stop_IT(motor_tim[i]);
             HAL_TIM_PWM_Stop(motor_tim[i], motor_channel[i]);
+            s_motor_done[i] = 1;      /* 通知回零状态机: 本段走完 */
             break;
         }
 
@@ -244,6 +439,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
                 Motor[i].target_step  = 0;
                 HAL_TIM_Base_Stop_IT(motor_tim[i]);
                 HAL_TIM_PWM_Stop(motor_tim[i], motor_channel[i]);
+                s_motor_done[i] = 1;      /* 通知回零状态机: 本段走完 */
                 break;
             }
         }
@@ -257,62 +453,16 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
         Motor[i].hz = next_hz;
 
-        /* ── 每 8 步更新力矩补偿 ── */
-        if ((Motor[i].current_step & 0x07) == 0)
-        {
-            Motor[i].comp_duty = torque_comp_get_duty(i, next_hz);
-        }
-
         /* ── 更新定时器 ──
-         * arr = TIMER_CLK_HZ / (hz + 1) - 1
-         * 因为 TIMER_CLK_HZ = 1000000, hz ≤ 65535
-         * arr ≥ 14 (安全, 不会溢出)
-         */
-        {
-            uint16_t arr = (uint16_t)(TIMER_CLK_HZ / (uint32_t)(next_hz + 1));
-            if (arr > 0) arr -= 1;
+         * arr_from_hz() 内部已处理 hz 极小时 uint16_t 截断的问题,
+         * 无需在此重复钳位。占空比恒 50%, 理由见 Motor_SetSpeed()。 */
+        uint16_t arr = arr_from_hz(next_hz);
 
-            /* 力矩补偿占空比 → 比较值 */
-            uint8_t duty = Motor[i].comp_duty;
-            if (duty < 30) duty = 50;
-            if (duty > 90) duty = 75;
-            uint16_t cmp = (uint16_t)((uint32_t)arr * duty / 100);
-
-            __HAL_TIM_SET_AUTORELOAD(motor_tim[i], arr);
-            __HAL_TIM_SET_COMPARE(motor_tim[i], motor_channel[i], cmp);
-            __HAL_TIM_SET_COUNTER(motor_tim[i], 0);
-        }
+        __HAL_TIM_SET_AUTORELOAD(motor_tim[i], arr);
+        __HAL_TIM_SET_COMPARE(motor_tim[i], motor_channel[i],
+                              (uint16_t)(arr / 2u));
+        __HAL_TIM_SET_COUNTER(motor_tim[i], 0);
 
         break;
     }
-    // else if (htim == &htim8)
-    // {
-    //     if (motor3_mode == Constant_step && target3_step)
-    //     {
-    //         current3_step++;
-    //         if (current3_step >= target3_step)
-    //         {
-    //             current3_step = 0;
-    //             target3_step = 0;
-    //             HAL_GPIO_WritePin(EN4OUT_GPIO_Port, EN4OUT_Pin, GPIO_PIN_RESET);
-    //             HAL_TIM_Base_Stop_IT(&htim8);
-    //             HAL_TIM_PWM_Stop(&htim8, TIM_CHANNEL_1);
-    //         }
-    //     }
-    // }
-    // else if (htim == &htim1)
-    // {
-    //     if (motor3_mode == Constant_step && target3_step)
-    //     {
-    //         current3_step++;
-    //         if (current3_step >= target3_step)
-    //         {
-    //             current3_step = 0;
-    //             target3_step = 0;
-    //             HAL_GPIO_WritePin(EN5OUT_GPIO_Port, EN5OUT_Pin, GPIO_PIN_RESET);
-    //             HAL_TIM_Base_Stop_IT(&htim1);
-    //             HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_1);
-    //         }
-    //     }
-    // }
 }

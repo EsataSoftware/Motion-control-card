@@ -350,16 +350,6 @@ bool calc_scurve_profile(const SCurveConfig *cfg, SCurvePlan *plan)
     plan->seg_bound[6] = plan->seg_bound[5] + plan->t6_steps;
     plan->seg_bound[7] = plan->seg_bound[6] + plan->t7_steps;
 
-    /* ── 设置时间边界 ── */
-    plan->seg_time_bound[0] = 0;
-    plan->seg_time_bound[1] = plan->t1_dur;
-    plan->seg_time_bound[2] = plan->seg_time_bound[1] + plan->t2_dur;
-    plan->seg_time_bound[3] = plan->seg_time_bound[2] + plan->t3_dur;
-    plan->seg_time_bound[4] = plan->seg_time_bound[3] + plan->t4_dur;
-    plan->seg_time_bound[5] = plan->seg_time_bound[4] + plan->t5_dur;
-    plan->seg_time_bound[6] = plan->seg_time_bound[5] + plan->t6_dur;
-    plan->seg_time_bound[7] = plan->seg_time_bound[6] + plan->t7_dur;
-
     /* ── 记录激活段数 ── */
     int segs = 0;
     if (plan->t1_steps > 0) segs++;
