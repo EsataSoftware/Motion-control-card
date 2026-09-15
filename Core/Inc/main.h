@@ -142,6 +142,40 @@ void Error_Handler(void);
  */
 #define NET_MODULE_BOOT_MS 10000u
 
+/* ──────────────────────────────────────────────────────────────────
+ * 六个轴的 STEP 引脚
+ *
+ * ⚠ 这几个宏是**手写的, 不是 CubeMX 生成的**。
+ *
+ *   原因: 这六个脚在 CubeMX 里是作为**定时器通道**配的 (TIM1_CH1 /
+ *   TIM8_CH2 / ...), 所以它们不出现在 gpio.c 的引脚列表里, 也就没有
+ *   自动生成的 `XXX_Pin` 宏。它们的实际配置写在 Core/Src/tim.c 的
+ *   HAL_TIM_MspPostInit() 里, 而且是**字面量** (GPIO_PIN_8 之类)。
+ *
+ *   在加上这几个宏之前, 全仓库**没有任何地方**能回答"轴 3 的 STEP
+ *   引脚叫什么" —— 想改引脚模式只能去翻 tim.c 的字面量。
+ *
+ *   保持它们与 tim.c 一致是你改硬件时唯一的责任。轴序与 include.c 的
+ *   motor_tim[] 一致:
+ *       轴1 PA8 (TIM1_CH1)   轴2 PC7 (TIM8_CH2)   轴3 PB10 (TIM2_CH3)
+ *       轴4 PB0 (TIM3_CH3)   轴5 PA3 (TIM5_CH4)   轴6 PB7 (TIM4_CH2)
+ *
+ * ⚠ 轴 3 在 PB10 上靠 __HAL_AFIO_REMAP_TIM2_PARTIAL_2() 才接到 TIM2_CH3。
+ *   任何把这些脚切回复用模式的代码都必须同时做这个重映射。
+ * ------------------------------------------------------------------ */
+#define STEP1_Pin           GPIO_PIN_8
+#define STEP1_GPIO_Port     GPIOA
+#define STEP2_Pin           GPIO_PIN_7
+#define STEP2_GPIO_Port     GPIOC
+#define STEP3_Pin           GPIO_PIN_10
+#define STEP3_GPIO_Port     GPIOB
+#define STEP4_Pin           GPIO_PIN_0
+#define STEP4_GPIO_Port     GPIOB
+#define STEP5_Pin           GPIO_PIN_3
+#define STEP5_GPIO_Port     GPIOA
+#define STEP6_Pin           GPIO_PIN_7
+#define STEP6_GPIO_Port     GPIOB
+
 /* USER CODE END Private defines */
 
 #ifdef __cplusplus

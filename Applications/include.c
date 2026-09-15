@@ -45,6 +45,31 @@ uint16_t dir_pins[MOTOR_COUNT + 1] = {
     DIR6OUT_Pin,
 };
 
+// STEP 引脚端口和引脚定义数组（下标从 1 开始，0 占位）
+//
+// ⚠ 这六个脚在 gpio.c 里找不到 —— 它们是定时器通道, 由 tim.c 的
+//   HAL_TIM_MspPostInit() 配置, 所以 CubeMX 没生成对应的宏。这里的
+//   宏是手写在 main.h 的 USER CODE 区的。改硬件时两处都要动, 见 main.h。
+GPIO_TypeDef *step_ports[MOTOR_COUNT + 1] = {
+    NULL,
+    STEP1_GPIO_Port,
+    STEP2_GPIO_Port,
+    STEP3_GPIO_Port,
+    STEP4_GPIO_Port,
+    STEP5_GPIO_Port,
+    STEP6_GPIO_Port,
+};
+
+uint16_t step_pins[MOTOR_COUNT + 1] = {
+    0,
+    STEP1_Pin,
+    STEP2_Pin,
+    STEP3_Pin,
+    STEP4_Pin,
+    STEP5_Pin,
+    STEP6_Pin,
+};
+
 // 定时器和通道定义数组（根据你当前使用的定时器顺序）
 TIM_HandleTypeDef *motor_tim[MOTOR_COUNT + 1] = {
     NULL,

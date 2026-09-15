@@ -20,6 +20,7 @@
 #include "trapezoid.h"        /* 梯形加减速 (原 math.h, 因遮蔽标准库而改名) */
 #include "fixed_math.h"
 #include "scurve_profile.h"
+#include "dwt_profiler.h"     /* ISR 周期计数 (P1-4) */
 
 /* ── 硬件层模块 ──
  * 注意大小写: 文件名是 Serial.h / INPUT.h / OUTPUT.h / PVD.h。
@@ -35,6 +36,12 @@
  * 放在 H_Tmc2209.h 之后, 因为它依赖 MotorStruct / MOTOR_COUNT。 */
 #include "homing.h"
 
+/* ── 应用层: 块引擎 (P4) ──
+ * planner 只依赖 fixed_math; step_gen 依赖 fixed_math + MOTOR_COUNT。
+ * 两者都排在上面那几个之后, 顺序没有额外约束。 */
+#include "planner.h"
+#include "step_gen.h"
+
 /* ── 硬件映射数组 (定义在 include.c) ── */
 
 extern TIM_HandleTypeDef *motor_tim[];
@@ -43,6 +50,11 @@ extern GPIO_TypeDef *en_ports[];
 extern uint16_t en_pins[];
 extern GPIO_TypeDef *dir_port[];
 extern uint16_t dir_pins[];
+/* STEP 引脚。这几个脚不在 gpio.c 里 (它们是定时器通道), 宏定义在
+ * main.h 的手写区, 与 Core/Src/tim.c 的 HAL_TIM_MspPostInit() 对应。
+ * 块引擎靠这张表决定往哪三个 BSRR/BRR 写什么。 */
+extern GPIO_TypeDef *step_ports[];
+extern uint16_t step_pins[];
 extern GPIO_TypeDef *input_ports[];
 extern uint16_t input_pins[];
 extern GPIO_TypeDef *output_ports[];

@@ -353,6 +353,18 @@ bool Motor_AnyRunning(void)
 
 void Motor_EmergencyStop(void)
 {
+    /* ── 先停块引擎 ──
+     * ⚠ 这一句必须存在, 而且必须在下面的循环**之前**。
+     *   块引擎用的是 TIM6, 不在 motor_tim[] 里, 所以下面那个循环
+     *   碰不到它。漏掉这一句的后果:
+     *     - PVD 掉电: 块引擎继续出脉冲, 直到单片机真的断电
+     *     - 链路看门狗超时: 轨迹一路跑到底 —— 正是看门狗要防的事
+     *   两种情况下外部都看不出来: 错误标志置上了, 机器却还在动。
+     *
+     *   放在前面是因为本函数可能从 PVD 中断调用, 掉电后可用时间
+     *   取决于母线电容, 优先停掉"还在产生脉冲"的那个源。 */
+    StepGen_EmergencyStop();
+
     for (uint8_t i = 1; i <= MOTOR_COUNT; i++)
     {
         /* 1. 先切断脉冲输出，避免电源跌落期间电机继续走步 */
@@ -383,6 +395,30 @@ void Motor_EmergencyStop(void)
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
+    /* ── 探针入口 ──
+     * 计时从本回调的第一行开始, 到函数返回为止, 不含 HAL 在
+     * IRQHandler 里判标志/清标志/查找回调的开销 (那部分另有几十周期)。
+     * 所以读数是"回调本体"的耗时, 是整体负载的下界, 不是上界。
+     * 详见 dwt_profiler.h。 */
+    uint32_t prof_t0 = DWT_Profiler_Enter();
+
+    /* ── 块引擎的单时基 ──
+     * 块引擎和旧引擎**共用这一个 HAL 回调** —— HAL 只认定时器实例,
+     * 不认谁"拥有"它, 所以必须在这里分流。
+     *
+     * 放在最前面 (而不是等下面的 for 循环跑完自然落到这里) 是因为两者
+     * 的路径完全不同: 旧引擎是"找到自己是哪个轴、处理那个轴", 块引擎
+     * 是"一次处理全部六个轴"。混在同一个循环里会让两边都读不懂。
+     *
+     * StepGen_OwnsTimer() 把"是不是 TIM6"这个知识封在 step_gen.c 里,
+     * 本文件不需要认识具体是哪个定时器实例。 */
+    if (StepGen_OwnsTimer(htim))
+    {
+        StepGen_IsrTick();
+        DWT_Profiler_Exit(prof_t0);
+        return;
+    }
+
     for (int i = 1; i <= MOTOR_COUNT; i++)
     {
         if (htim != motor_tim[i]) continue;
@@ -465,4 +501,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
         break;
     }
+
+    /* ── 探针出口 ── */
+    DWT_Profiler_Exit(prof_t0);
 }

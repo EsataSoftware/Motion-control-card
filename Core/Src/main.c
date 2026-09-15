@@ -102,7 +102,11 @@ int main(void)
   OUTPUT_init();
   PVD_Config();
   fixed_math_init();     // 初始化定点数查表 (平方根/正弦)
+  DWT_Profiler_Init();   // 打开 DWT 循环计数器 (ISR 负载实测, 见 dwt_profiler.h)
   Homing_Init();         // 回零状态机复位 (参数在 homing.c 的配置表里)
+  Planner_Init();        // 前瞻队列清空
+  StepGen_Init();        // 块引擎: 只建引脚映射表, **不动引脚、不开 TIM6**
+                         // 开机默认仍走老的六定时器路径, 引擎切换见 0x30 指令
   Scheduler_Setup();     // 初始化任务调度
   HAL_Delay(NET_MODULE_BOOT_MS);  // 等外部网口模块就绪, 见 main.h 中的说明
   Serial_Init();
