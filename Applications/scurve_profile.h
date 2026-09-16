@@ -52,11 +52,6 @@ typedef struct
     fixed_t  t4_dur;
     fixed_t  t5_dur, t6_dur, t7_dur;
 
-    /* 注: 这里曾有一个 fixed_t seg_time_bound[8] (各段累计时间边界),
-     *     只有写、从无读取 —— 与实际在用的 seg_bound[8] 只差一个词,
-     *     极易误用。已删除。若将来需要按时间而非步数定位当前段, 再加
-     *     回来并**同时加上读取方**。 */
-
     /* ── 关键速度值 (fixed_t) ── */
     fixed_t  v_start_fp;
     fixed_t  v_max_fp;

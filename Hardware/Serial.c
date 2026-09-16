@@ -22,11 +22,7 @@ static volatile uint8_t  s_link_err;
 
 SerialFeedResult SerialParser_Feed(SerialParser *p, uint8_t byte)
 {
-    /* ── 帧头: 重置并开始新帧 ──
-     * 这里**总是**重置 len, 即使原本已在帧内。这是刻意的:
-     * 半帧卡死 (例如网口模块重连切断了字节流) 时, 下一个 0xFF
-     * 就是重新同步点。原实现在这里不重置计数, 于是 len 会一直
-     * 累加、越过 10 字节缓冲的边界写到相邻内存里。 */
+    /* 帧头总是重置 len，半帧卡死时靠下一个 0xFF 重新同步。 */
     if (byte == SERIAL_FRAME_HEAD)
     {
         p->state    = 1;
@@ -42,10 +38,7 @@ SerialFeedResult SerialParser_Feed(SerialParser *p, uint8_t byte)
     /* ── 帧尾 ── */
     if (byte == SERIAL_FRAME_TAIL)
     {
-        /* 兼容原实现的特殊约定: 帧内只收到 1 个字节 (即只收到 CMD)
-         * 时, 这个 0xFE 被当作**数据**而不是帧尾。
-         * 后果是 "FF CMD FE" 这种零载荷帧不会结束 —— 见 Serial.h 陷阱 2。
-         * 保留它是因为本轮协议冻结, 不能改变任何既有帧的解析结果。 */
+        /* 帧内仅 1 字节时 0xFE 当数据，兼容原实现。 */
         if (p->len == 1)
         {
             p->buf[p->len++] = byte;
@@ -68,8 +61,7 @@ SerialFeedResult SerialParser_Feed(SerialParser *p, uint8_t byte)
     /* ── 普通数据字节 ── */
     if (p->len >= SERIAL_RX_BUF_SIZE)
     {
-        /* 满了。标记溢出但**不写** —— 继续吸收到帧尾再整帧丢弃,
-         * 这样至少能保持与后续字节流的同步。 */
+        /* 溢出：不写，吸收到帧尾后整帧丢弃。 */
         p->overflow = 1;
         return SERIAL_FEED_NONE;
     }
@@ -257,15 +249,6 @@ void Serial3_Printf(char *format, ...)
  *  接收
  * ══════════════════════════════════════════════════════════════════ */
 
-/**
- * 函数：原子地取出一整帧
- * 参 数：cmd      输出, 帧的指令码
- * 参 数：buf      输出, 帧的 DATA
- * 参 数：buf_size buf 的容量
- * 返回 值：实际拷贝的 DATA 字节数；0 表示当前没有新帧
- *
- * 见 Serial.h 中关于"为什么不能分两步取 CMD 和 DATA"的说明。
- */
 uint8_t Serial3_GetFrame(uint8_t *cmd, uint8_t *buf, uint8_t buf_size)
 {
   uint8_t len, n, i;
@@ -273,10 +256,6 @@ uint8_t Serial3_GetFrame(uint8_t *cmd, uint8_t *buf, uint8_t buf_size)
   if (!s_rx_ready)
     return 0;
 
-  /* ── 临界区 ──
-   * 必须让 CMD 与 DATA 来自同一帧。若在此期间 ISR 又收到一帧,
-   * 它只会把 s_rx_ready 重新置 1 (新数据留下, 下次再取),
-   * 不会破坏本次已拷贝出去的内容。 */
   __disable_irq();
   s_rx_ready = 0;
 
@@ -293,12 +272,6 @@ uint8_t Serial3_GetFrame(uint8_t *cmd, uint8_t *buf, uint8_t buf_size)
   return n;
 }
 
-/**
- * 函数：USART接收中断回调函数
- *
- * 只做两件事: 把字节喂给解析器、重启 DMA。
- * 不在 ISR 里做任何业务判断, 那些留给 1 kHz 的 Command_Control()。
- */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART3) // 确保是USART3的中断
@@ -307,8 +280,6 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 
     if (r == SERIAL_FEED_FRAME)
     {
-      /* 只置标志。DATA 留在 s_parser.buf 里, 由 Serial3_GetFrame()
-       * 在临界区内连同 CMD 一起拷走。 */
       s_rx_ready = 1;
       Link_NotifyFrame();
     }

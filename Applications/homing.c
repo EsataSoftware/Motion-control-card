@@ -1,21 +1,17 @@
 /**
  * @file    homing.c
- * @brief   回零实现 —— 见 homing.h 的设计说明
+ * @brief   回零实现
  */
 
 #include "include.h"
 
-/* ══════════════════════════════════════════════════════════════════
- *  ★★★  配 置 表  ★★★
- *
- *  这里有**必须按你的机器实际情况修改**的参数。默认值只是"能安全跑起来"
- *  的保守估计, 不是我推荐的工作参数。
- *
- *  改之前先把 homing.h 顶部的状态机图读一遍。
- * ══════════════════════════════════════════════════════════════════ */
 
+/* 按实际机器修改。输入上拉：开关闭合读 0 → active_level=0。
+ * 第一次上机: fast_rate 保持低速，max_steps 设为行程 1.2 倍，手放急停。
+ */
 typedef struct
 {
+
     uint8_t  input_num;      /* 限位开关接在第几路输入 (1..8)             */
     uint8_t  active_level;   /* 触发时的电平: 1=高有效, 0=低有效          */
     uint8_t  dir_toward;     /* 朝限位运动的方向 (0 或 1)                 */
@@ -29,22 +25,6 @@ typedef struct
     uint32_t timeout_ms;     /* 单状态墙钟兜底超时                        */
 } HomingAxisConfig;
 
-/*  ⚠⚠⚠  第一次上机前必须做的三件事  ⚠⚠⚠
- *
- *   1. fast_rate 先保持 200 或更低。回零是唯一会主动撞限位的动作。
- *   2. max_steps 改成**实际行程的 1.2 倍**。现在的 20000 只是个占位数,
- *      它决定了"找不到开关时电机最多走多远"。设大了等于没保护。
- *   3. 手放在急停上, 不装工件、不装刀、空载先跑一遍。
- *
- *  ⚠ 电平极性: 8 路输入在 gpio.c 里都是 GPIO_PULLUP。所以开关闭合
- *    (把引脚拉到 GND) 时读数为 0, 即 **低有效 → active_level = 0**。
- *    若你的限位是常闭 (NC) 接法, 逻辑相反, 要改成 1。
- *    填错极性的后果是: 回零一开始就认为"已经碰到限位", 直接跳到
- *    脱离步骤 —— 不会撞机, 但也不会动到真正的零点。
- *
- *  ⚠ 限位输入号默认按轴号一一对应 (轴 1 → INPUT1 … 轴 6 → INPUT6),
- *    这只是个方便猜的默认值。你的机器上不一定这么接, 必须核对原理图。
- */
 static const HomingAxisConfig homing_cfg[MOTOR_COUNT + 1] =
 {
     /* [0] 占位, 不使用 */
@@ -71,13 +51,6 @@ static uint8_t s_pending_mask;
  *  内部: 限位读取
  * ══════════════════════════════════════════════════════════════════ */
 
-/**
- * Homing_LimitTriggered — 该轴的限位开关是否处于触发态
- *
- * 直接读 IDR 而不是调 HAL_GPIO_ReadPin(): 前者省掉一次函数调用。
- * HAL 的实现本来就是 `(port->IDR & pin) != 0`, 语义完全一致。
- * 这个函数会在 ISR 的每个脉冲上被调用, 省下的调用开销是实打实的。
- */
 static bool Homing_LimitTriggered(uint8_t axis)
 {
     uint8_t  idx = homing_cfg[axis].input_num;
@@ -101,15 +74,6 @@ static void Homing_Fail(uint8_t axis, uint8_t err)
 {
     HomingRuntime *h = &homing_rt[axis];
 
-    /* 出错时停脉冲并关使能。理由是: 电机很可能正顶在硬限位上, 持续
-     * 通电流只会发热甚至损坏, 而停机观察是此时唯一该做的事。
-     *
-     * ⚠ 必须用 Motor_Disable() 而不是手写 `Motor[axis].en = 0` ——
-     *   后者只改软件状态, **EN 引脚上的电平不会变** (引脚只在
-     *   Motor_SetSpeed() 里被写过), 驱动器会继续通电流。
-     *
-     * ⚠ 如果这条轴是竖直的、靠电机力矩悬停, 关使能会让它掉下来 ——
-     *   那种场合请改回 Motor_StopPulse(axis), 并另加机械抱闸。 */
     Motor_Disable(axis);
 
     h->check_limit = 0;
@@ -214,12 +178,7 @@ static void Homing_StartOne(uint8_t axis)
 
     if (Homing_LimitTriggered(axis))
     {
-        /* 开机时滑台常常正停在限位上 —— 这是正常现象, 不是错误。
-         * 先反方向脱离, 让它离开开关, 再开始正式寻位。
-         * 若一直脱离不开, ISR 的逐脉冲超程检查会置 HOME_EV_TRAVEL,
-         * 状态机在 PRE_PULLOFF 下把它翻译成 HOME_ERR_STUCK ——
-         * "恒读触发"通常意味着**开关断线**(输入全上拉)。 */
-        h->state = HOME_PRE_PULLOFF;
+        h->state = HOME_PRE_PULLOFF;   /* 已压限位则先脱离 */
         Motor_Set(axis, Constant_speed, (GPIO_PinState)c->pulloff_dir,
                   c->backoff_rate, 0, 0, 0);
     }
@@ -316,10 +275,6 @@ bool Homing_Start(uint8_t axis_mask)
         return false;
     }
 
-    /* ── 逐轴预检: 配置合法 + 轴处于停止态 ──
-     * 任何一项不过就整体拒绝, 不做"部分启动"。理由: 部分启动会让上位机
-     * 以为自己发的整组回零生效了, 而实际只有一部分轴在动 —— 这种
-     * 半执行状态比干脆失败更难排查。 */
     for (uint8_t a = 1; a <= MOTOR_COUNT; a++)
     {
         if (!(axis_mask & (uint8_t)(1u << (a - 1u))))
@@ -333,8 +288,7 @@ bool Homing_Start(uint8_t axis_mask)
 
         if (homing_cfg[a].fast_rate < 16u || homing_cfg[a].slow_rate < 16u)
         {
-            /* 见 H_Tmc2209.c 的 arr_from_hz(): 速度低于 16 steps/s 时
-             * ARR 会溢出 uint16 被钳位, 实际速度与设定值不符。 */
+            /* hz < 16 时 ARR 会被钳位。 */
             homing_rt[a].err = HOME_ERR_BAD_CONFIG;
             return false;
         }
@@ -377,9 +331,6 @@ void Homing_Abort(uint8_t axis_mask)
         if (!Homing_IsAxisActive(a))
             continue;
 
-        /* 立即停脉冲并关使能, 不做减速 —— 中止是操作者的主动意图,
-         * 越快停越好。见 Homing_Fail() 里关于必须用 Motor_Disable()
-         * 而不是手写 en = 0 的说明。 */
         Motor_Disable(a);
 
         homing_rt[a].check_limit = 0;
@@ -387,12 +338,6 @@ void Homing_Abort(uint8_t axis_mask)
         homing_rt[a].state       = HOME_IDLE;
     }
 
-    /* 被中止的轴可能本来是"排着队还没轮到"的那一个, 它一退场, 后面
-     * 的轴就没人推进了 —— 所以这里必须补一次推进。
-     * 例如一次启动 6 轴, 轴 1 在动、轴 2~6 排队; 此时中止轴 1,
-     * 若不补这一句, 轴 2~6 会永远停在 IDLE 且 s_pending_mask 非 0,
-     * 导致 Homing_IsBusy() 恒为 true —— 整块板再也接不了回零指令。
-     * s_pending_mask 为 0 时本调用是空操作。 */
     Homing_StartNextPending();
 }
 
@@ -502,14 +447,6 @@ void Homing_Task_1kHz(void)
 
             if (ev == HOME_EV_TRAVEL)
             {
-                /* 超程的**含义**取决于当前在哪一段:
-                 *   - PRE_PULLOFF: 开关一直不释放 → 断线/极性接反
-                 *   - SEEK_*:      走完 max_steps 还没碰到开关
-                 * 分开报码, 学弟照着错误码就能直接定位问题在哪一侧。
-                 *
-                 * ⚠ 这里必须按状态分派, 不能在 PRE_PULLOFF 分支里再写
-                 *   一个独立的步数判据 —— ISR 的检查是**逐脉冲**的, 一定
-                 *   比 1 kHz 任务先到, 那样写出来的判据永远不会命中。 */
                 uint8_t code = (h->state == HOME_PRE_PULLOFF)
                              ? HOME_ERR_STUCK
                              : HOME_ERR_MAX_STEPS;
@@ -552,13 +489,6 @@ void Homing_Task_1kHz(void)
         switch (h->state)
         {
         case HOME_PRE_PULLOFF:
-            /* 等开关释放。这里是 1 ms 轮询, 而 backoff_rate 默认 200
-             * steps/s, 即每毫秒才 0.2 步 —— 轮询精度绰绰有余。
-             *
-             * 一直不释放的情况**不在这里判**: 它由 ISR 的逐脉冲超程
-             * 检查兜住, 再在上面的 HOME_EV_TRAVEL 分支里报成
-             * HOME_ERR_STUCK。那种情形通常是开关断线 (输入全上拉,
-             * 断线时恒读高) 或常闭/常开接法接反。 */
             if (!Homing_LimitTriggered(a))
             {
                 Homing_EnterSeekFast(a);
@@ -566,8 +496,7 @@ void Homing_Task_1kHz(void)
             break;
 
         case HOME_PULLOFF:
-            /* 脱离段是定步运动, 走完由 ISR 置 done 标志。
-             * 不能用限位判断 —— 这一段开始时开关还压着。 */
+            /* 脱离段开始时开关还压着，只能等定步完成。 */
             if (Motor_TakeDoneFlag(a))
             {
                 Homing_EnterSeekSlow(a);
@@ -575,14 +504,8 @@ void Homing_Task_1kHz(void)
             break;
 
         case HOME_SET_ZERO:
-            /* 到了这一步才真正"置零"。
-             * 做成独立的一拍而不是在 EnterSetZero() 里顺手做掉, 是为了
-             * 让状态序列可以通过 0x22 观察到 —— 调试时能看清停在了哪一步。 */
             Motor[a].abs_pos = 0;
             Motor[a].mode    = STOP_mode;   /* 轴不再"运动中"         */
-            /* 使能保持: 回零后驱动器继续通电流把机构锁在零点。
-             * 竖直轴如果不想一直通电, 在这里改成 Motor[a].en = 0 ——
-             * 但那样它会在重力下缓慢下滑。 */
             h->state         = HOME_DONE;
             h->check_limit   = 0;
             h->trav_steps    = 0;
